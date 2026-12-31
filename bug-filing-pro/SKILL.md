@@ -157,8 +157,9 @@ python3 .claude/skills/bug-filing-pro/bmo-file-bug flags <bug-id> \
 ```
 
 `--comment-file <path>` posts a Markdown comment with the bug change.
-`--flag 'needinfo:X'` clears an existing flag: the script looks up its id,
-matching the requestee too when one is given (`needinfo:X:dev@mozilla.com`).
+`--flag 'needinfo:X'` clears an existing flag, and `--attachment-flag 'review:X'`
+one on the attachment: the script looks up its id, matching the requestee too
+when one is given (`needinfo:X:dev@mozilla.com`).
 With `--attachment <attId>`, `--obsolete` marks that attachment obsolete and
 `--attachment-comment '<text>'` posts a comment with the change.
 

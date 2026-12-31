@@ -253,13 +253,50 @@ def preview_html(run):
 
 
 class AttachmentChangeTest(unittest.TestCase):
-    def run_flags(self, *argv):
+    def run_flags(self, *argv, flag_api=None):
         args = bmo_file_bug.build_parser().parse_args(
             ["flags", "123", *argv, "--dry-run", "--preview", "none"])
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
-            bmo_file_bug.cmd_flags(args)
+            bmo_file_bug.cmd_flags(args, flag_api=flag_api)
         return stdout.getvalue()
+
+    def test_clear_looks_up_the_attachment_flag(self):
+        calls = []
+
+        def api(method, path, on_error):
+            calls.append((method, path))
+            return {"bugs": {}, "attachments": {"5": {"flags": [
+                {"id": 7, "name": "review", "requestee": "a@example.com"},
+                {"id": 8, "name": "review", "requestee": "b@example.com"},
+            ]}}}
+
+        out = self.run_flags(
+            "--attachment", "5", "--attachment-flag", "review:X:b@example.com",
+            flag_api=api)
+        self.assertEqual(calls, [("GET", "bug/attachment/5?include_fields=flags")])
+        self.assertIn('"id": 8', out)
+        self.assertNotIn('"name": "review"', out)
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                self.run_flags("--attachment", "5", "--attachment-flag",
+                               "review:X", flag_api=api)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("attachment 5 has 2 review flags", stderr.getvalue())
+
+    def test_failed_lookup_is_reported(self):
+        def api(*args, **kwargs):
+            raise bmo_file_bug.BMOError(404, "no such attachment")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                self.run_flags("--attachment", "5", "--attachment-flag",
+                               "review:X", flag_api=api)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("no such attachment", stderr.getvalue())
 
     def test_obsolete_and_comment_are_sent_with_the_attachment(self):
         out = self.run_flags("--attachment", "5", "--obsolete",
@@ -290,6 +327,24 @@ class AttachmentChangeTest(unittest.TestCase):
         self.assertIn("<code>needinfoX</code>", page)
         self.assertIn("Mark attachment obsolete", page)
         self.assertIn("Superseded.", page)
+
+
+class BrowserFormTest(unittest.TestCase):
+    def test_lists_are_sent_as_one_value(self):
+        # enter_bug.cgi keeps only the first of a repeated parameter.
+        args = bmo_file_bug.build_parser().parse_args([
+            "create", "--product", "Core", "--component", "Audio/Video",
+            "--summary", "Test bug", "--description", "Text",
+            "--blocks", "1", "--blocks", "2", "--depends-on", "3,4",
+            "--see-also", "https://example.com/a",
+            "--see-also", "https://example.com/b",
+        ])
+        url = bmo_file_bug._enter_bug_url(bmo_file_bug.build_bug_payload(args))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertEqual(query["blocked"], ["1,2"])
+        self.assertEqual(query["dependson"], ["3,4"])
+        self.assertEqual(
+            query["see_also"], ["https://example.com/a,https://example.com/b"])
 
 
 class RegressedByTest(unittest.TestCase):

@@ -142,19 +142,30 @@ def parse_field(spec):
     return key.strip(), val
 
 
-def resolve_cleared_flags(bug_id, flags, flag_api=None):
-    """Give each cleared bug flag ('name:X[:requestee]') the id it needs.
+def fetch_flags(kind, ident, flag_api):
+    """Return the flags now set on a bug or an attachment."""
+    path = f"bug/{ident}" if kind == "bug" else f"bug/attachment/{ident}"
+    result = flag_api("GET", f"{path}?include_fields=flags", on_error="raise")
+    if kind == "bug":
+        return result["bugs"][0].get("flags", [])
+    return result["attachments"][str(ident)].get("flags", [])
 
-    BMO clears an existing flag only by id; a name alone asks for a new flag.
-    The flag is matched by name, and by requestee when one is given.
+
+def resolve_cleared_flags(kind, ident, flags, flag_api=None):
+    """Give each cleared flag ('name:X[:requestee]') the id it needs.
+
+    kind is "bug" or "attachment", and ident its id. BMO clears an existing
+    flag only by id; a name alone asks for a new flag. The flag is matched by
+    name, and by requestee when one is given.
     """
     if not any(f["status"] == "X" and "id" not in f for f in flags):
         return flags
     if flag_api is None:
         flag_api = api
-    result = flag_api("GET", f"bug/{bug_id}?include_fields=flags",
-                      on_error="raise")
-    existing = result["bugs"][0].get("flags", [])
+    try:
+        existing = fetch_flags(kind, ident, flag_api)
+    except BMOError as e:
+        die(f"cannot look up the flags on {kind} {ident}: {e}")
     resolved = []
     for flag in flags:
         if flag["status"] != "X" or "id" in flag:
@@ -169,9 +180,9 @@ def resolve_cleared_flags(bug_id, flags, flag_api=None):
         label = flag["name"] + (f" for {flag['requestee']}"
                                 if "requestee" in flag else "")
         if not matches:
-            die(f"bug {bug_id} has no {label} flag to clear")
+            die(f"{kind} {ident} has no {label} flag to clear")
         if len(matches) > 1:
-            die(f"bug {bug_id} has {len(matches)} {label} flags; "
+            die(f"{kind} {ident} has {len(matches)} {label} flags; "
                 "add the requestee to pick one")
         resolved.append({"id": matches[0]["id"], "status": "X"})
     return resolved
@@ -455,17 +466,13 @@ def _enter_bug_url(bug):
                      ("whiteboard", "status_whiteboard")):
         if bug.get(src):
             fields.append((dst, bug[src]))
-    for b in bug.get("blocks", []):
-        fields.append(("blocked", str(b)))
-    for d in bug.get("depends_on", []):
-        fields.append(("dependson", str(d)))
-    if bug.get("regressed_by"):
-        # One comma-separated value: the form reads only the first of several.
-        fields.append(("regressed_by", ",".join(map(str, bug["regressed_by"]))))
-    for s in bug.get("see_also", []):
-        fields.append(("see_also", s))
-    if bug.get("keywords"):
-        fields.append(("keywords", ",".join(bug["keywords"])))
+    # One comma-separated value each: given a repeated parameter, the form
+    # keeps only the first.
+    for src, dst in (("blocks", "blocked"), ("depends_on", "dependson"),
+                     ("regressed_by", "regressed_by"),
+                     ("see_also", "see_also"), ("keywords", "keywords")):
+        if bug.get(src):
+            fields.append((dst, ",".join(map(str, bug[src]))))
     return (BMO + "/enter_bug.cgi?"
             + urllib.parse.urlencode(fields, quote_via=urllib.parse.quote))
 
@@ -722,7 +729,10 @@ def cmd_flags(args, flag_api=None):
 
     # A cleared flag is sent as a bare id; the preview needs its name.
     named_flags = bug_flags + att_flags
-    bug_flags = resolve_cleared_flags(args.bug_id, bug_flags, flag_api)
+    bug_flags = resolve_cleared_flags("bug", args.bug_id, bug_flags, flag_api)
+    if att_flags:
+        att_flags = resolve_cleared_flags(
+            "attachment", int(args.attachment), att_flags, flag_api)
     bug_body = {}
     if bug_flags:
         bug_body["flags"] = bug_flags
