@@ -16,7 +16,8 @@ Usage:
     bmo-file-bug create --product P --component C --summary S
         --description-file body.md [--type defect] [--severity S2]
         [--priority P2] [--version unspecified] [--op-sys OS] [--platform P]
-        [--keywords a,b] [--blocks N]... [--depends-on N]... [--see-also URL]...
+        [--keywords a,b] [--blocks N]... [--depends-on N]... [--regressed-by N]...
+        [--see-also URL]...
         [--cc a@m.c,b@m.c] [--assigned-to u] [--group g]...
         [--whiteboard TEXT]
         [--flag 'name:status[:requestee]']... [--field cf_x=value]...
@@ -29,7 +30,9 @@ Usage:
     bmo-file-bug flags <bug-id> [--flag 'name:status[:requestee]']...
         [--whiteboard TEXT]
         [--field cf_x=value]...
-        [--attachment <attId> --attachment-flag 'name:status[:requestee]']...
+        [--comment-file PATH]
+        [--attachment <attId> [--attachment-flag 'name:status[:requestee]']...
+            [--obsolete] [--attachment-comment TEXT]]
         [--dry-run] [--preview html|none]
 
     bmo-file-bug list <bug-id>
@@ -137,6 +140,41 @@ def parse_field(spec):
     if not sep:
         die(f"bad --field {spec!r}; expected key=value")
     return key.strip(), val
+
+
+def resolve_cleared_flags(bug_id, flags, flag_api=None):
+    """Give each cleared bug flag ('name:X[:requestee]') the id it needs.
+
+    BMO clears an existing flag only by id; a name alone asks for a new flag.
+    The flag is matched by name, and by requestee when one is given.
+    """
+    if not any(f["status"] == "X" and "id" not in f for f in flags):
+        return flags
+    if flag_api is None:
+        flag_api = api
+    result = flag_api("GET", f"bug/{bug_id}?include_fields=flags",
+                      on_error="raise")
+    existing = result["bugs"][0].get("flags", [])
+    resolved = []
+    for flag in flags:
+        if flag["status"] != "X" or "id" in flag:
+            resolved.append(flag)
+            continue
+        matches = [
+            f for f in existing
+            if f["name"] == flag["name"]
+            and ("requestee" not in flag
+                 or f.get("requestee") == flag["requestee"])
+        ]
+        label = flag["name"] + (f" for {flag['requestee']}"
+                                if "requestee" in flag else "")
+        if not matches:
+            die(f"bug {bug_id} has no {label} flag to clear")
+        if len(matches) > 1:
+            die(f"bug {bug_id} has {len(matches)} {label} flags; "
+                "add the requestee to pick one")
+        resolved.append({"id": matches[0]["id"], "status": "X"})
+    return resolved
 
 
 def flatten_csv(values, as_int=False):
@@ -361,11 +399,12 @@ def _html_attachments(attachments):
     )
 
 
-def render_html_preview(title, banner, rows, description, flags, attachments):
+def render_html_preview(title, banner, rows, description, flags, attachments,
+                        text_heading="Description"):
     desc_block = ""
     if description:
         desc_block = (
-            "<h2>Description</h2>"
+            f"<h2>{html.escape(text_heading)}</h2>"
             "<p class=note>Shown as plain text; BMO renders a subset of "
             "markdown server-side.</p>"
             f"<pre>{html.escape(description)}</pre>"
@@ -420,6 +459,9 @@ def _enter_bug_url(bug):
         fields.append(("blocked", str(b)))
     for d in bug.get("depends_on", []):
         fields.append(("dependson", str(d)))
+    if bug.get("regressed_by"):
+        # One comma-separated value: the form reads only the first of several.
+        fields.append(("regressed_by", ",".join(map(str, bug["regressed_by"]))))
     for s in bug.get("see_also", []):
         fields.append(("see_also", s))
     if bug.get("keywords"):
@@ -517,6 +559,9 @@ def build_bug_payload(args):
     depends_on = flatten_csv(args.depends_on, as_int=True)
     if depends_on:
         bug["depends_on"] = depends_on
+    regressed_by = flatten_csv(args.regressed_by, as_int=True)
+    if regressed_by:
+        bug["regressed_by"] = regressed_by
     if args.flag:
         bug["flags"] = [parse_flag(f) for f in args.flag]
     for spec in args.field or []:
@@ -580,6 +625,7 @@ def cmd_create(args):
                 ("Summary", bug.get("summary")), ("Keywords", bug.get("keywords")),
                 ("Whiteboard", bug.get("whiteboard")),
                 ("Blocks", bug.get("blocks")), ("Depends on", bug.get("depends_on")),
+                ("Regressed by", bug.get("regressed_by")),
                 ("CC", bug.get("cc")), ("See also", bug.get("see_also")),
                 ("Groups", bug.get("groups")), ("Assigned to", bug.get("assigned_to")),
             ]
@@ -645,7 +691,7 @@ def cmd_attach(args):
         sys.exit(1)
 
 
-def cmd_flags(args):
+def cmd_flags(args, flag_api=None):
     bug_flags = [parse_flag(f) for f in (args.flag or [])]
     att_flags = [parse_flag(f) for f in (args.attachment_flag or [])]
     fields = dict(parse_field(s) for s in (args.field or []))
@@ -653,20 +699,45 @@ def cmd_flags(args):
         if "whiteboard" in fields:
             die("pass only one of --whiteboard or --field whiteboard=...")
         fields["whiteboard"] = args.whiteboard
-    if args.attachment_flag and not args.attachment:
-        die("--attachment-flag requires --attachment <id>")
+    if (args.attachment_flag or args.obsolete or args.attachment_comment) \
+            and not args.attachment:
+        die("--attachment-flag/--obsolete/--attachment-comment require "
+            "--attachment <id>")
     if args.attachment is not None and not str(args.attachment).isdigit():
         die(f"--attachment must be a numeric id, got {args.attachment!r}")
-    if not bug_flags and not att_flags and not fields:
-        die("nothing to do: pass --flag, --whiteboard, --field, or "
-            "--attachment-flag")
+    comment = None
+    if args.comment_file:
+        try:
+            with open(args.comment_file, encoding="utf-8") as fh:
+                comment = fh.read()
+        except OSError as e:
+            die(f"cannot read --comment-file: {e}")
+        if not comment.strip():
+            die("--comment-file is empty")
+    if not (bug_flags or att_flags or fields or comment or args.obsolete
+            or args.attachment_comment):
+        die("nothing to do: pass --flag, --whiteboard, --field, "
+            "--comment-file, --attachment-flag, --obsolete or "
+            "--attachment-comment")
 
+    # A cleared flag is sent as a bare id; the preview needs its name.
+    named_flags = bug_flags + att_flags
+    bug_flags = resolve_cleared_flags(args.bug_id, bug_flags, flag_api)
     bug_body = {}
     if bug_flags:
         bug_body["flags"] = bug_flags
     bug_body.update(fields)
-    att_body = {"ids": [int(args.attachment)], "flags": att_flags} \
-        if att_flags else None
+    if comment:
+        bug_body["comment"] = {"body": comment, "is_markdown": True}
+    att_body = None
+    if att_flags or args.obsolete or args.attachment_comment:
+        att_body = {"ids": [int(args.attachment)]}
+        if att_flags:
+            att_body["flags"] = att_flags
+        if args.obsolete:
+            att_body["is_obsolete"] = True
+        if args.attachment_comment:
+            att_body["comment"] = args.attachment_comment
 
     if args.dry_run:
         print("DRY RUN -- no flags will be changed.\n")
@@ -680,12 +751,16 @@ def cmd_flags(args):
             rows = [("Target bug", f"{BMO}/show_bug.cgi?id={args.bug_id}")]
             if args.attachment:
                 rows.append(("Target attachment", args.attachment))
+            if args.obsolete:
+                rows.append(("Mark attachment obsolete", "yes"))
+            if args.attachment_comment:
+                rows.append(("Attachment comment", args.attachment_comment))
             for k, v in fields.items():
                 rows.append((k, v))
             render_html_preview(
                 f"Flag changes for bug {args.bug_id}",
-                "Nothing has been changed yet.", rows, None,
-                bug_flags + att_flags, None)
+                "Nothing has been changed yet.", rows, comment,
+                named_flags, None, text_heading="Comment")
         return
 
     ensure_auth()
@@ -780,6 +855,8 @@ def build_parser():
     pc.add_argument("--blocks", action="append", help="bug number (repeatable)")
     pc.add_argument("--depends-on", dest="depends_on", action="append",
                     help="bug number (repeatable)")
+    pc.add_argument("--regressed-by", dest="regressed_by", action="append",
+                    help="bug number (repeatable)")
     pc.add_argument("--flag", action="append", metavar="name:status[:requestee]",
                     help="bug-level flag (repeatable)")
     pc.add_argument("--field", action="append", metavar="key=value",
@@ -812,6 +889,12 @@ def build_parser():
     pf.add_argument("--attachment-flag", dest="attachment_flag", action="append",
                     metavar="name:status[:requestee]",
                     help="attachment-level flag (repeatable; needs --attachment)")
+    pf.add_argument("--obsolete", action="store_true",
+                    help="mark --attachment obsolete")
+    pf.add_argument("--attachment-comment", dest="attachment_comment",
+                    help="comment posted with the --attachment change")
+    pf.add_argument("--comment-file", dest="comment_file", metavar="PATH",
+                    help="Markdown comment posted with the bug change")
     add_common_opts(pf, ["html", "none"])
     pf.set_defaults(func=cmd_flags)
 

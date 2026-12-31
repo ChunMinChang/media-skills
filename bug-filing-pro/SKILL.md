@@ -94,6 +94,7 @@ flags, and they require an API key.)
   before preview and filing.
 - Status whiteboard: `--whiteboard '[text]'` sets it directly when creating the
   bug.
+- Regressions: `--regressed-by <bug>` records the bug that caused it.
 
 ### Step 5 — Dry-run and preview (REQUIRED for API filing)
 Run with `--dry-run`. Default `--preview html` opens a local page rendering the
@@ -154,6 +155,12 @@ python3 .claude/skills/bug-filing-pro/bmo-file-bug flags <bug-id> \
     --field cf_status_firefox142=fixed \
     --attachment <attId> --attachment-flag 'review:+' --dry-run
 ```
+
+`--comment-file <path>` posts a Markdown comment with the bug change.
+`--flag 'needinfo:X'` clears an existing flag: the script looks up its id,
+matching the requestee too when one is given (`needinfo:X:dev@mozilla.com`).
+With `--attachment <attId>`, `--obsolete` marks that attachment obsolete and
+`--attachment-comment '<text>'` posts a comment with the change.
 
 **List a bug's attachments and their flags:**
 ```
