@@ -133,9 +133,11 @@ relay it; the bug itself is already filed.
 
 **No-key path (from Step 0):** run the same `create` command with `--browser-file`
 (and no `--dry-run`). It opens the prefilled form in the browser for the user to
-submit themselves and prints which attachments/flags it couldn't include. Nothing
-is filed by the script — tell the user to click Submit, then add those
-attachments/flags manually on the new bug.
+submit themselves. It prints what the form can't include (attachments, flags,
+groups, other fields) and which custom fields (`cf_*`, such as tracking flags) the
+form may ignore. Nothing is filed by the script — relay both lists, and tell the
+user to check the custom fields, click Submit, then add whatever is missing
+manually on the new bug.
 
 ## Other operations
 

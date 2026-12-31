@@ -446,50 +446,63 @@ def render_html_preview(title, banner, rows, description, flags, attachments,
     _open(path, is_file=True)
 
 
+# Bug fields that enter_bug.cgi can prefill, and its parameter for each.
+FORM_PARAMS = {
+    "product": "product", "component": "component", "summary": "short_desc",
+    "description": "comment", "type": "bug_type", "version": "version",
+    "severity": "bug_severity", "priority": "priority", "op_sys": "op_sys",
+    "platform": "rep_platform", "assigned_to": "assigned_to",
+    "whiteboard": "status_whiteboard", "blocks": "blocked",
+    "depends_on": "dependson", "regressed_by": "regressed_by",
+    "see_also": "see_also", "keywords": "keywords", "cc": "cc",
+}
+
+
+def _is_custom_field(name):
+    """Custom fields are prefilled only if BMO shows them on new bugs."""
+    return name.startswith("cf_")
+
+
+def _field_text(value):
+    if isinstance(value, (list, tuple)):
+        return ",".join(map(str, value))
+    return str(value)
+
+
 def _enter_bug_url(bug):
-    """Build a prefilled enter_bug.cgi URL (body fields only).
+    """Build a prefilled enter_bug.cgi URL.
 
     enter_bug.cgi cannot carry attachments (browsers forbid pre-filling a file
-    input from a URL) or flags, so only body fields are included.
+    input from a URL) or flags; _skipped_for_form() lists what is left out.
     """
+    # A list goes in one comma-separated value: given a repeated parameter,
+    # the form keeps only the first.
     fields = [
-        ("product", bug["product"]),
-        ("component", bug["component"]),
-        ("short_desc", bug["summary"]),
+        (FORM_PARAMS.get(name, name), _field_text(value))
+        for name, value in bug.items()
+        if value and (name in FORM_PARAMS or _is_custom_field(name))
     ]
-    if bug.get("description"):
-        fields.append(("comment", bug["description"]))
-    for src, dst in (("type", "bug_type"), ("version", "version"),
-                     ("severity", "bug_severity"), ("priority", "priority"),
-                     ("op_sys", "op_sys"), ("platform", "rep_platform"),
-                     ("assigned_to", "assigned_to"),
-                     ("whiteboard", "status_whiteboard")):
-        if bug.get(src):
-            fields.append((dst, bug[src]))
-    # One comma-separated value each: given a repeated parameter, the form
-    # keeps only the first.
-    for src, dst in (("blocks", "blocked"), ("depends_on", "dependson"),
-                     ("regressed_by", "regressed_by"),
-                     ("see_also", "see_also"), ("keywords", "keywords")):
-        if bug.get(src):
-            fields.append((dst, ",".join(map(str, bug[src]))))
     return (BMO + "/enter_bug.cgi?"
             + urllib.parse.urlencode(fields, quote_via=urllib.parse.quote))
 
 
 def _skipped_for_form(bug, attachments):
-    """List what enter_bug.cgi cannot carry (attachments, flags), for warnings."""
+    """List everything _enter_bug_url() leaves out, for warnings."""
     skipped = []
     if attachments:
         skipped.append("attachments: "
                        + ", ".join(a["file_name"] for a in attachments))
-    if bug.get("flags"):
-        skipped.append("flags: " + ", ".join(
-            f["name"] + f["status"]
-            + (f" -> {f['requestee']}" if f.get("requestee") else "")
-            for f in bug["flags"]))
-    if bug.get("groups"):
-        skipped.append("groups: " + ", ".join(bug["groups"]))
+    for name, value in bug.items():
+        if not value or name in FORM_PARAMS or _is_custom_field(name):
+            continue
+        if name == "flags":
+            value = [
+                f["name"] + f["status"]
+                + (f" -> {f['requestee']}" if f.get("requestee") else "")
+                for f in value]
+        if isinstance(value, (list, tuple)):
+            value = ", ".join(map(str, value))
+        skipped.append(f"{name}: {value}")
     return skipped
 
 
@@ -505,8 +518,8 @@ def open_form_preview(bug):
 
 def file_via_browser(bug, attachments):
     """No-key fallback: open the prefilled form for the user to submit under
-    their own account. The form cannot carry attachments or flags, so list
-    those so the user can add them manually afterward."""
+    their own account. List what the form cannot carry, such as attachments
+    and flags, so the user can add it manually afterward."""
     print("No API key -- opening the prefilled bug form in your browser.")
     print("Review it and click Submit to file the bug under your own account.")
     skipped = _skipped_for_form(bug, attachments)
@@ -515,6 +528,13 @@ def file_via_browser(bug, attachments):
               "(or set an API key to automate):")
         for s in skipped:
             print("  " + s)
+    custom = [f"{name}: {_field_text(value)}" for name, value in bug.items()
+              if value and _is_custom_field(name)]
+    if custom:
+        print("NOTE: the form may ignore these -- check them before you "
+              "submit, and add any that are missing after filing:")
+        for c in custom:
+            print("  " + c)
     _open(_enter_bug_url(bug))
 
 

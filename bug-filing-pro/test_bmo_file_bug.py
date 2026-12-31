@@ -347,6 +347,51 @@ class BrowserFormTest(unittest.TestCase):
             query["see_also"], ["https://example.com/a,https://example.com/b"])
 
 
+    def test_nothing_is_dropped_silently(self):
+        args = bmo_file_bug.build_parser().parse_args([
+            "create", "--product", "Core", "--component", "Audio/Video",
+            "--summary", "Test bug", "--description", "Text",
+            "--type", "defect", "--severity", "S2", "--priority", "P2",
+            "--op-sys", "Linux", "--platform", "x86_64", "--keywords", "crash",
+            "--blocks", "1", "--depends-on", "2", "--regressed-by", "3",
+            "--see-also", "https://example.com/a", "--assigned-to", "me@example.com",
+            "--cc", "a@example.com,b@example.com", "--group", "some-group",
+            "--whiteboard", "[note]", "--flag", "needinfo:?:c@example.com",
+            "--field", "cf_status_firefox142=affected",
+            "--field", "url=https://example.com/page",
+        ])
+        bug = bmo_file_bug.build_bug_payload(args)
+        opened = []
+        stdout = io.StringIO()
+        with mock.patch.object(bmo_file_bug, "_open", opened.append):
+            with contextlib.redirect_stdout(stdout):
+                bmo_file_bug.file_via_browser(bug, [])
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(opened[0]).query)
+        self.assertEqual(query["cc"], ["a@example.com,b@example.com"])
+        self.assertEqual(query["cf_status_firefox142"], ["affected"])
+
+        missing, maybe_ignored = stdout.getvalue().split("may ignore these")
+        self.assertIn("flags: needinfo? -> c@example.com", missing)
+        self.assertIn("groups: some-group", missing)
+        self.assertIn("url: https://example.com/page", missing)
+        self.assertIn("cf_status_firefox142: affected", maybe_ignored)
+
+        # Every field is either in the form or in a warning.
+        for name in bug:
+            with self.subTest(field=name):
+                param = bmo_file_bug.FORM_PARAMS.get(name, name)
+                self.assertTrue(param in query or f"{name}: " in missing)
+
+    def test_no_warning_when_the_form_carries_everything(self):
+        stdout = io.StringIO()
+        with mock.patch.object(bmo_file_bug, "_open", lambda url: None):
+            with contextlib.redirect_stdout(stdout):
+                bmo_file_bug.file_via_browser(
+                    {"product": "Core", "component": "Audio/Video",
+                     "summary": "Test bug", "cc": ["a@example.com"]}, [])
+        self.assertNotIn("NOTE", stdout.getvalue())
+
+
 class RegressedByTest(unittest.TestCase):
     def parse(self, *argv):
         return bmo_file_bug.build_parser().parse_args([
